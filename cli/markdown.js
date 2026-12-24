@@ -1,11 +1,4 @@
-/**
- * A small Markdown renderer for a reply that arrives in pieces, for a colour terminal: **bold**,
- * `inline code`, fenced code blocks, headings, bullet and numbered lists and quotes, with words
- * wrapped to the terminal's width. It is given text that hide() has already checked. Taking a mark
- * out of a word can join its two halves into a key hide() could not see (ak_**<hex>**), so each word
- * is checked again as the screen shows it, and printed hidden and unstyled when that finds one. A
- * code block's own lines are printed exactly as written, so a copy from the screen is the code.
- */
+import { stripTerminalControls } from './hidden.js';
 
 const BOLD = '\x1b[1m';
 const BOLD_OFF = '\x1b[22m';
@@ -15,52 +8,52 @@ const CODE_OFF = '\x1b[39m';
 const RESET = '\x1b[0m';
 
 const FENCE = /^\s*(`{3,}|~{3,})/;
+const EMPTY_NUMBERED_ITEM = /^ {0,3}\d{1,9}[.)][ \t]*\r?$/;
+const TABLE_RULE = /^\|(?:\s*:?-+:?\s*\|)+$/;
+const COLUMN_GAP = '  ';
+const MIN_COLUMN = 6;
 
 export class Markdown {
            #width        ;
-  /** Text not looked at yet: the start of a line not yet known to be a heading, list or fence. */
   #buf = '';
-  /** An open code block's lines, its opening line first; shown whole when it closes or the reply ends. */
   #fence                  = null;
   #fenceMark = '';
+  #table                                              = null;
   #lineStart = true;
   #col = 0;
-  /** Where a wrapped line of the current block starts, such as after a list's bullet. */
   #indent = 0;
   #heading = false;
   #bold = false;
-  /** The length of the backtick run that opened the code span, or 0 outside one. */
   #code = 0;
   #word = '';
-  /** The pending word as the screen shows it, without colour codes. */
   #plain = '';
   #wordLen = 0;
   #spaces = '';
-  /** flush() printed a word that may go on in the next piece: its rest is never wrapped away from it. */
   #cont = false;
            #hide                          ;
+           #fences         ;
+           #cellWidth                          ;
 
-  /** width: the terminal's columns; a word that would pass it starts a new line. hide: what takes a key out of text. */
-  constructor(width        , hide                           = (text) => text) {
+  /** With `fences` false a code block is drawn indented and dim, without its fence lines. */
+  constructor(width        , hide                           = (text) => text, fences = true, cellWidth = terminalWidth) {
     this.#width = Math.max(20, width);
     this.#hide = hide;
+    this.#fences = fences;
+    this.#cellWidth = cellWidth;
   }
 
-  /** The screen went to a new line for something else, such as a tool step's line. */
+  /** Resets layout after an unrelated terminal line, such as a tool update. */
   newLine() {
     this.#col = 0;
   }
 
-  /** Takes the next piece of the reply; returns what can be shown now. */
+  /** Returns the part of an incoming reply that is ready to display. */
   push(text        )         {
     this.#buf += text;
     return this.#drain(false);
   }
 
-  /**
-   * Shows the word being written now, without waiting for the space after it: the caller knows the
-   * piece ended at the end of a word. A line start or code block not yet known stays held.
-   */
+  /** Displays the pending word once the caller knows it is complete. */
   flush()         {
     if (this.#fence || this.#lineStart) return '';
     const s = this.#flushWord();
@@ -68,10 +61,11 @@ export class Markdown {
     return s;
   }
 
-  /** The reply has ended: returns everything still held, an open code block included, styles closed. */
+  /** Flushes the remaining reply, including any open code block, and closes styles. */
   end()         {
     let s = this.#drain(true);
     if (this.#fence) s += this.#showFence(null);
+    if (this.#table) s += this.#showTable();
     s += this.#flushWord() + this.#closeStyles();
     this.#lineStart = true;
     this.#indent = 0;
@@ -95,7 +89,40 @@ export class Markdown {
       if (this.#lineStart) {
         const nl = this.#buf.indexOf('\n');
         const head = nl < 0 ? this.#buf : this.#buf.slice(0, nl);
-        if (nl < 0 && !final && !decided(head)) break;
+        if (head.trimStart().startsWith('|')) {
+          if (nl < 0 && !final) break;
+          if (this.#table) {
+            const row = tableRow(head);
+            if (row) {
+              this.#table.rows.push(row);
+              this.#buf = nl < 0 ? '' : this.#buf.slice(nl + 1);
+              continue;
+            }
+          } else if (nl >= 0 && head.trimEnd().endsWith('|')) {
+            const next = this.#buf.indexOf('\n', nl + 1);
+            if (next < 0 && !final) break;
+            const separator = this.#buf.slice(nl + 1, next < 0 ? undefined : next).trim();
+            if (TABLE_RULE.test(separator)) {
+              const rule = separator.slice(1, -1).split('|').map((cell) => cell.trim());
+              const header = tableRow(head);
+              if (header?.length === rule.length) {
+                this.#table = { rows: [header], rule };
+                this.#buf = next < 0 ? '' : this.#buf.slice(next + 1);
+                continue;
+              }
+            }
+          }
+        }
+        if (this.#table) {
+          if (nl < 0 && !final && !head.trim()) break;
+          out += this.#showTable();
+          continue;
+        }
+        if (nl < 0 && !final && !lineStartReady(head)) break;
+        if (EMPTY_NUMBERED_ITEM.test(head)) {
+          this.#buf = nl < 0 ? '' : this.#buf.slice(nl + 1);
+          continue;
+        }
         const fence = FENCE.exec(head);
         if (fence) {
           this.#fence = [head];
@@ -119,7 +146,6 @@ export class Markdown {
       }
       if (c === '`') {
         const run = /^`+/.exec(this.#buf) [0];
-        // A run at the end of the piece may go on in the next one.
         if (run.length === this.#buf.length && !final) break;
         this.#buf = this.#buf.slice(run.length);
         if (!this.#code) {
@@ -159,7 +185,6 @@ export class Markdown {
     this.#wordLen += text.length;
   }
 
-  /** Reads what kind of line this is and shows its mark: a heading, a list item, a quote or a rule. */
   #startLine(head        , whole         )         {
     this.#lineStart = false;
     this.#col = 0;
@@ -197,7 +222,6 @@ export class Markdown {
     return '';
   }
 
-  /** Shows the pending word, on a new line when it would pass the width. */
   #flushWord()         {
     if (!this.#word) return '';
     let s = '';
@@ -210,8 +234,8 @@ export class Markdown {
       s = this.#spaces;
       this.#col += this.#spaces.length;
     }
+    // Stripping Markdown syntax can uncover a credential.
     const hidden = this.#hide(this.#plain);
-    // Shown unstyled, then the styles still open after the word are put back.
     if (hidden !== this.#plain) s += `${CODE_OFF}${BOLD_OFF}${hidden}${this.#code ? CODE : ''}${this.#bold || this.#heading ? BOLD : ''}`;
     else s += this.#word;
     this.#col += this.#wordLen;
@@ -222,7 +246,6 @@ export class Markdown {
     return s;
   }
 
-  /** A line's styles end with it: a ** or ` left open does not colour the next line. */
   #closeStyles()         {
     let s = '';
     if (this.#code) s += CODE_OFF;
@@ -233,12 +256,55 @@ export class Markdown {
     return s;
   }
 
-  /** A whole code block: its fence lines dim, its own lines exactly as written. closing is null when the reply ended first. */
+  #showTable()         {
+    const { rows, rule } = this.#table ;
+    this.#table = null;
+    const measure = this.#cellWidth;
+    const clean = (text        ) => stripTerminalControls(this.#hide(text));
+    const widths = rule.map(() => 1);
+    const cells = rows.map((row) => rule.map((_, column) => {
+      const plain = stripTerminalControls(row[column] ?? '');
+      const text = clean(plain).replace(/\t/g, ' ').trim();
+      widths[column] = Math.max(widths[column], measure(text));
+      return text;
+    }));
+
+    let room = this.#width - COLUMN_GAP.length * (widths.length - 1);
+    if (room < MIN_COLUMN * widths.length) {
+      const [header, ...body] = cells;
+      const wrap = (text        ) => wrapCell(text, this.#width, measure).map(clean).join('\n');
+      if (!body.length) return `${BOLD}${wrap(header.join(COLUMN_GAP))}${BOLD_OFF}\n`;
+      return body.map((row) => row.map((text, i) => wrap(`${header[i]}: ${text}`.trimEnd())).join('\n')).join('\n\n') + '\n';
+    }
+
+    const shortestFirst = widths.map((_, i) => i).sort((a, b) => widths[a] - widths[b]);
+    shortestFirst.forEach((column, i) => {
+      widths[column] = Math.min(widths[column], Math.floor(room / (widths.length - i)));
+      room -= widths[column];
+    });
+    const lineWidth = this.#width - room;
+    return cells.map((row, i) => {
+      const wrapped = row.map((text, column) => wrapCell(text, widths[column], measure));
+      const height = wrapped.reduce((max, lines) => Math.max(max, lines.length), 1);
+      const lines = Array.from({ length: height }, (_, line) => wrapped.map((lines, column) => {
+        const text = lines[line] ?? '';
+        const spare = widths[column] - measure(text);
+        let left = 0;
+        if (rule[column].endsWith(':')) left = rule[column].startsWith(':') ? Math.floor(spare / 2) : spare;
+        return ' '.repeat(left) + text + ' '.repeat(spare - left);
+      }).join(COLUMN_GAP).trimEnd()).map(clean);
+      if (i === 0) return lines.map((line) => `${BOLD}${line}${BOLD_OFF}\n`).join('') + `${DIM}${'─'.repeat(lineWidth)}${RESET}\n`;
+      return lines.join('\n') + '\n';
+    }).join('');
+  }
+
+  // Preserve code contents for copy and paste.
   #showFence(closing               )         {
     const [open, ...lines] = this.#fence ;
     this.#fence = null;
     this.#lineStart = true;
     this.#col = 0;
+    if (!this.#fences) return lines.map((l) => `  ${DIM}${l}${RESET}\n`).join('');
     let s = `${DIM}${open}${RESET}\n`;
     for (const l of lines) s += `${l}\n`;
     if (closing !== null) s += `${DIM}${closing}${RESET}\n`;
@@ -246,14 +312,87 @@ export class Markdown {
   }
 }
 
-/** True once the start of a line says what kind of line it is, so it can be shown before its end comes. */
-function decided(head        )          {
+function tableRow(head        )                  {
+  const line = head.trim();
+  if (line.length < 2 || !line.endsWith('|')) return null;
+  const tokens = Array.from(line.matchAll(/\\+|`+|\*\*|\|/g));
+  const lastTick = new Map                ();
+  for (const token of tokens) if (token[0].startsWith('`')) lastTick.set(token[0], token.index);
+  const cells = [];
+  let start = 1;
+  let cell = '';
+  let code = '';
+  let escapeNext = false;
+  for (const { 0: mark, index } of tokens.slice(1)) {
+    cell += line.slice(start, index);
+    start = index + mark.length;
+    if (escapeNext) {
+      cell += mark;
+      escapeNext = false;
+    } else if (mark === '|' && !code) {
+      cells.push(cell);
+      if (start === line.length) return cells;
+      cell = '';
+    } else if (mark.startsWith('\\')) {
+      const next = line[start];
+      escapeNext = mark.length % 2 === 1 && (next === '|' || (!code && next === '`'));
+      const length = code ? mark.length - Number(escapeNext) : Math.ceil(mark.length / 2) - Number(escapeNext);
+      cell += '\\'.repeat(length);
+    } else if (mark === code) {
+      code = '';
+    } else if (!code && mark.startsWith('`') && lastTick.get(mark)  > index) {
+      code = mark;
+    } else if (mark !== '**' || code) {
+      cell += mark;
+    }
+  }
+  return null;
+}
+
+function wrapCell(text        , limit        , measure                          )           {
+  if (measure(text) <= limit) return [text];
+  const lines = [];
+  let line = '';
+  for (const word of text.split(/ +/)) {
+    if (line && measure(`${line} ${word}`) > limit) {
+      lines.push(line);
+      line = '';
+    }
+    if (measure(word) <= limit) {
+      line = line ? `${line} ${word}` : word;
+      continue;
+    }
+    let width = 0;
+    for (const char of word) {
+      const next = measure(char);
+      if (line && width + next > limit) {
+        lines.push(line);
+        line = '';
+        width = 0;
+      }
+      line += char;
+      width += next;
+    }
+  }
+  return [...lines, line];
+}
+
+const WIDE = /[\u1100-\u115f\u2329\u232a\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6\u{1b000}-\u{1b2ff}\u{20000}-\u{3fffd}\p{Emoji_Presentation}]/u;
+
+function terminalWidth(text        )         {
+  let width = 0;
+  for (const char of text) {
+    if (!/[\p{Mn}\p{Me}\p{Cf}]/u.test(char)) width += WIDE.test(char) ? 2 : 1;
+  }
+  return width;
+}
+
+function lineStartReady(head        )          {
   const t = head.trimStart();
   if (!t) return false;
-  // A fence needs its whole first line; one or two backticks may yet be the start of one.
   if (/^(```|~~~)/.test(t) || /^[`~]{1,2}$/.test(t)) return false;
-  // Only dashes, stars, underscores and spaces may yet be a rule, which needs the whole line.
   if (/^[-*_\s]+$/.test(t)) return false;
+  if (EMPTY_NUMBERED_ITEM.test(head)) return false;
   if (!/^[#\-*+>_0-9]/.test(t)) return true;
   return /\s/.test(t) || t.length >= 16;
 }
